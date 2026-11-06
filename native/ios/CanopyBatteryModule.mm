@@ -1,4 +1,4 @@
-// CanopyBatteryModule.mm — the iOS host module behind Native.Battery (module "Battery").
+// CanopyBatteryModule.mm — the iOS module behind canopy/battery (module "Battery").
 //
 // iOS analog of android/.../modules/BatteryModule.java. Adopts the §4.1 CanopyModule protocol;
 // the §4.2 CanopyNativeModuleBridge wraps it into a canopy::NativeModule and registers it, so
