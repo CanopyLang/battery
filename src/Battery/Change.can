@@ -12,19 +12,23 @@ this module directly.
 import Json.Decode as Decode
 
 
-{-| Current battery state. `level` is 0.0..1.0; `charging` is true while charging or full. -}
+{-| Current battery state. `level` is 0.0..1.0; `charging` is true while charging or full;
+`plugged` is true while on external power (AC, USB, wireless, dock), charging or not. -}
 type alias Status =
     { level : Float
     , charging : Bool
+    , plugged : Bool
     }
 
 
-{-| `{"level": Float, "charging": Bool}`, the reply of `status` and every `changes` event. -}
+{-| `{"level": Float, "charging": Bool, "plugged": Bool}`, the reply of `status` and every
+`changes` event. -}
 decoder : Decode.Decoder Status
 decoder =
-    Decode.map2 Status
+    Decode.map3 Status
         (Decode.field "level" Decode.float)
         (Decode.field "charging" Decode.bool)
+        (Decode.field "plugged" Decode.bool)
 
 
 {-| The level in whole percent, rounded (0.004 is 0, 0.995 is 100). -}
@@ -34,8 +38,8 @@ percent s =
 
 
 {-| Whether `next` is worth delivering after `last` (the reading delivered before, `Nothing`
-when none has been): the first reading always is; after that only a different whole percent or
-a different `charging`. The hosts already filter this way; this keeps a duplicate (a host
+when none has been): the first reading always is; after that only a different whole percent, a
+different `charging` or a different `plugged`. The hosts already filter this way; this keeps a duplicate (a host
 re-priming a reading) from reaching the app twice.
 -}
 isChange : Maybe Status -> Status -> Bool
@@ -45,4 +49,4 @@ isChange last next =
             True
 
         Just prev ->
-            prev.charging /= next.charging || percent prev /= percent next
+            prev.charging /= next.charging || prev.plugged /= next.plugged || percent prev /= percent next

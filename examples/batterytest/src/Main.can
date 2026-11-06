@@ -89,6 +89,12 @@ show s =
             else
                 "not charging"
            )
+        ++ (if s.plugged then
+                ", plugged"
+
+            else
+                ", unplugged"
+           )
 
 
 view : Model -> Native.Node Msg

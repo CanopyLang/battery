@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # check-on-emulator.sh — drive examples/batterytest on a headless emulator and print what the app
 # heard: status, the primed changes reading, unplug, a temperature-only update (not delivered),
-# level 42, the same level again (not delivered), plug in, unsubscribe + subscribe (primed again).
+# level 42, the same level again (not delivered), plugged but not charging, unplug, plug in and
+# charge, unsubscribe + subscribe (primed again).
 # Build the APK first (canopy-native apk examples/batterytest --local). On the build box, from
 # the package root:
 #   canopy-remote run --mem 7G --tool canopy-native -- bash examples/batterytest/check-on-emulator.sh
@@ -24,6 +25,8 @@ echo "--- unplug (status discharging)"; a shell dumpsys battery unplug; a shell 
 echo "--- temperature only (no emit expected)"; a shell dumpsys battery set temp 310; sleep 3
 echo "--- level 42"; a shell dumpsys battery set level 42; sleep 3
 echo "--- level 42 again + voltage (no emit expected)"; a shell dumpsys battery set level 42; sleep 3
+echo "--- plug ac, status not charging (a charge limit)"; a shell dumpsys battery set ac 1; a shell dumpsys battery set status 4; sleep 4
+echo "--- unplug again"; a shell dumpsys battery unplug; sleep 4
 echo "--- plug ac (status charging)"; a shell dumpsys battery set ac 1; a shell dumpsys battery set status 2; sleep 4
 echo "--- toggle (unsubscribe/subscribe)"
 a shell input tap 200 200; sleep 2; a shell input tap 200 200; sleep 3

@@ -1,6 +1,7 @@
 # canopy/battery
 
-Read the battery level (0.0..1.0) and whether it is charging, once (`Battery.status`) or live
+Read the battery level (0.0..1.0), whether it is charging and whether it is plugged in, once
+(`Battery.status`) or live
 (`Battery.changes`). No permission is needed.
 
 Under CONSOLIDATION rule R1 (`canopy/native/plans/CONSOLIDATION.md`) the package owns every part
@@ -24,7 +25,7 @@ import Task
 Task.attempt GotBattery Battery.status
 
 subscriptions model =
-    Battery.changes BatteryChanged   -- now, then on a charging flip or a whole-percent change
+    Battery.changes BatteryChanged   -- now, then on a plug / charging flip or a whole-percent change
 ```
 
 `canopy-native` finds the package in the dependency graph, adds its `native/android` and
@@ -36,8 +37,8 @@ call fails with `Native.Module.ModuleNotFound "Battery"`.
 
 | Method | Args | Reply |
 |---|---|---|
-| `status` | `{}` | `{"level": Float, "charging": Bool}` (level 0.0..1.0; charging is true while charging or full) |
-| `changes` (stream) | `{}` | the same object per event: the current reading on subscribe, then one per whole-percent level change or charging flip |
+| `status` | `{}` | `{"level": Float, "charging": Bool, "plugged": Bool}` (level 0.0..1.0; charging: charging or full; plugged: on external power, also while a docked device holds its charge and reports not charging) |
+| `changes` (stream) | `{}` | the same object per event: the current reading on subscribe, then one per whole-percent level change, charging flip or plugged flip |
 
 Errors use the shared `{"code", "message"}` shape (`com.canopyhost.ModuleReply`), which
 `Native.Module` reports as `Rejected "code:message"`.

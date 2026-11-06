@@ -28,8 +28,8 @@ main : Test
 main =
     describe "Battery"
         [ asyncTest "status sends {} to Battery.status and decodes the reply"
-            (Host.run [ ( "Battery", "status", Host.ok (Encode.object [ ( "level", Encode.float 0.75 ), ( "charging", Encode.bool True ) ]) ) ] Battery.status
-                |> Task.map (Expect.equal ( Ok { level = 0.75, charging = True }, [ "Battery.status {}" ] ))
+            (Host.run [ ( "Battery", "status", Host.ok (Encode.object [ ( "level", Encode.float 0.75 ), ( "charging", Encode.bool True ), ( "plugged", Encode.bool True ) ]) ) ] Battery.status
+                |> Task.map (Expect.equal ( Ok { level = 0.75, charging = True, plugged = True }, [ "Battery.status {}" ] ))
                 |> Task.mapError never
             )
         , asyncTest "a reply of the wrong shape fails with Decode"
@@ -55,32 +55,44 @@ changeTests : List Test
 changeTests =
     [ test "an event decodes to a Status"
         (\_ ->
+            Decode.decodeString Change.decoder "{\"level\":0.42,\"charging\":false,\"plugged\":true}"
+                |> Expect.equal (Ok { level = 0.42, charging = False, plugged = True })
+        )
+    , test "an event without plugged does not decode"
+        (\_ ->
             Decode.decodeString Change.decoder "{\"level\":0.42,\"charging\":false}"
-                |> Expect.equal (Ok { level = 0.42, charging = False })
+                |> Result.toMaybe
+                |> Expect.equal Nothing
         )
     , test "an event without charging does not decode"
         (\_ ->
-            Decode.decodeString Change.decoder "{\"level\":0.42}"
+            Decode.decodeString Change.decoder "{\"level\":0.42,\"plugged\":true}"
                 |> Result.toMaybe
                 |> Expect.equal Nothing
         )
     , test "percent rounds the level to a whole percent"
         (\_ ->
-            List.map (\l -> Change.percent { level = l, charging = False }) [ 0.0, 0.004, 0.425, 0.995, 1.0 ]
+            List.map (\l -> Change.percent { level = l, charging = False, plugged = False }) [ 0.0, 0.004, 0.425, 0.995, 1.0 ]
                 |> Expect.equal [ 0, 0, 43, 100, 100 ]
         )
     , test "the first reading is always a change"
-        (\_ -> Change.isChange Nothing { level = 0.5, charging = False } |> Expect.equal True)
+        (\_ -> Change.isChange Nothing { level = 0.5, charging = False, plugged = False } |> Expect.equal True)
     , test "the same reading again is not a change"
-        (\_ -> Change.isChange (Just { level = 0.5, charging = False }) { level = 0.5, charging = False } |> Expect.equal False)
+        (\_ -> Change.isChange (Just { level = 0.5, charging = False, plugged = False }) { level = 0.5, charging = False, plugged = False } |> Expect.equal False)
     , test "less than a whole percent is not a change"
-        (\_ -> Change.isChange (Just { level = 0.501, charging = True }) { level = 0.503, charging = True } |> Expect.equal False)
+        (\_ -> Change.isChange (Just { level = 0.501, charging = True, plugged = True }) { level = 0.503, charging = True, plugged = True } |> Expect.equal False)
     , test "a whole percent is a change"
-        (\_ -> Change.isChange (Just { level = 0.5, charging = True }) { level = 0.51, charging = True } |> Expect.equal True)
+        (\_ -> Change.isChange (Just { level = 0.5, charging = True, plugged = True }) { level = 0.51, charging = True, plugged = True } |> Expect.equal True)
     , test "charging starting is a change at the same level"
-        (\_ -> Change.isChange (Just { level = 0.5, charging = False }) { level = 0.5, charging = True } |> Expect.equal True)
+        (\_ -> Change.isChange (Just { level = 0.5, charging = False, plugged = True }) { level = 0.5, charging = True, plugged = True } |> Expect.equal True)
     , test "charging stopping is a change at the same level"
-        (\_ -> Change.isChange (Just { level = 0.8, charging = True }) { level = 0.8, charging = False } |> Expect.equal True)
+        (\_ -> Change.isChange (Just { level = 0.8, charging = True, plugged = True }) { level = 0.8, charging = False, plugged = True } |> Expect.equal True)
+    , test "plugging in is a change at the same level and charging"
+        (\_ -> Change.isChange (Just { level = 0.8, charging = False, plugged = False }) { level = 0.8, charging = False, plugged = True } |> Expect.equal True)
+    , test "unplugging is a change at the same level and charging"
+        (\_ -> Change.isChange (Just { level = 0.8, charging = False, plugged = True }) { level = 0.8, charging = False, plugged = False } |> Expect.equal True)
+    , test "a plugged device holding its charge (not charging) stays unchanged"
+        (\_ -> Change.isChange (Just { level = 0.8, charging = False, plugged = True }) { level = 0.802, charging = False, plugged = True } |> Expect.equal False)
     ]
 
 
