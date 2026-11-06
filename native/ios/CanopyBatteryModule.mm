@@ -1,71 +1,123 @@
 // CanopyBatteryModule.mm — the iOS module behind canopy/battery (module "Battery").
 //
-// iOS analog of android/.../modules/BatteryModule.java. Adopts the §4.1 CanopyModule protocol;
-// the §4.2 CanopyNativeModuleBridge wraps it into a canopy::NativeModule and registers it, so
-// __canopy_call(module="Battery", "status", …) routes to -invokeMethod: here.
+// iOS analog of android/.../modules/BatteryModule.java. "changes" is a live SUBSCRIPTION, so
+// this subclasses CanopyStreamingModuleBase (the iOS StreamingJniModule: per-channel sinks,
+// first-subscriber laziness, prime-on-subscribe), like canopy/navigation's
+// CanopyLifecycleModule. "status" is a one-shot handler on the same module.
 //
-// Wire contract (must match Battery.can and BatteryModule.java):
-//   status {} -> {"level":<float 0.0..1.0>,"charging":<bool>}
+// Wire contract (must match Battery.can, Battery/Change.can and BatteryModule.java):
+//   status  {}          -> {"level":<float 0.0..1.0>,"charging":<bool>}
+//   changes {} (stream) -> {"level":<float 0.0..1.0>,"charging":<bool>}, primed on subscribe,
+//                          then on every whole-percent level change or charging flip
 //
-// Android reads the sticky ACTION_BATTERY_CHANGED broadcast synchronously. The iOS analog is
-// UIDevice's batteryLevel / batteryState, which require batteryMonitoringEnabled=YES first. Those
-// are MAIN-THREAD UIKit reads, so — like the Android module needs no thread hop because its read is
-// fast — we hop to the main queue (UIDevice is a main-thread API) and resolve from there; the
-// CanopyComplete block hops to JS internally, so no extra main-hop is needed after resolving.
+// Android reads the sticky ACTION_BATTERY_CHANGED broadcast. The iOS analog is UIDevice's
+// batteryLevel / batteryState, which need batteryMonitoringEnabled=YES first; they are
+// MAIN-THREAD UIKit reads, so every read hops to the main queue (CanopyComplete and
+// -emitOnChannel:event: hop to JS internally).
 //
-// batteryLevel is already 0.0..1.0 (matching Android's level/scale normalization), or -1.0 when
-// monitoring is unavailable (e.g. the Simulator), which we report as level 0.0 + charging false —
-// the truthful analog of Android's "no battery status available" path resolving a zeroed status
-// rather than rejecting, so a UI never special-cases the Simulator.
+// changes: the first subscriber adds observers for UIDeviceBatteryStateDidChangeNotification
+// and UIDeviceBatteryLevelDidChangeNotification; each emits only when the whole percent or
+// charging differs from the last emit. Every subscribe also emits the current reading (the
+// prime; Battery.can drops it for listeners that already have it). The observers are
+// process-lived (never removed on unsubscribe), like Lifecycle's, so the base's cached last
+// event stays current for later subscribers.
+//
+// batteryLevel is already 0.0..1.0 (matching Android's level/scale), or -1.0 when monitoring is
+// unavailable (the Simulator), reported as level 0.0 + charging false rather than a rejection,
+// so a UI never special-cases the Simulator.
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 
-#import "CanopyModule.h"
+#import "CanopyStreamingModuleBase.h"
 #import "CanopyModuleSupport.h"
 
-@interface CanopyBatteryModule : NSObject <CanopyModule>
+@interface CanopyBatteryModule : CanopyStreamingModuleBase
 @end
 
-@implementation CanopyBatteryModule
+@implementation CanopyBatteryModule {
+  BOOL _observing;
+  NSInteger _lastPercent;   // -1 until the first emit
+  BOOL _lastCharging;
+}
 
-- (NSString *)moduleName { return @"Battery"; }
+- (instancetype)initWithModuleName:(NSString *)name {
+  if ((self = [super initWithModuleName:name])) { _lastPercent = -1; }
+  return self;
+}
 
-- (BOOL)invokeMethod:(NSString *)method
-                args:(NSString *)argsJson
-              callId:(NSString *)callId
-            complete:(CanopyComplete)complete {
-  if (![method isEqualToString:@"status"]) { return NO; }  // unknown → ModuleNotFound
+// Main thread only. Enables monitoring (idempotent; left on, it is cheap).
+static void readBattery(double *level, BOOL *charging) {
+  UIDevice *device = UIDevice.currentDevice;
+  if (!device.isBatteryMonitoringEnabled) { device.batteryMonitoringEnabled = YES; }
+  float raw = device.batteryLevel;  // 0.0..1.0, or -1.0 when unavailable
+  double l = (raw < 0.0f) ? 0.0 : (double)raw;
+  *level = (l > 1.0) ? 1.0 : l;
+  UIDeviceBatteryState state = device.batteryState;
+  *charging = (state == UIDeviceBatteryStateCharging || state == UIDeviceBatteryStateFull);
+}
 
-  // UIDevice battery APIs are main-thread; hop there (the CanopyComplete block re-marshals to JS
-  // internally, so resolving from the main queue is correct with no further hop).
-  dispatch_async(dispatch_get_main_queue(), ^{
-    @try {
-      UIDevice *device = UIDevice.currentDevice;
+static NSString *statusJson(double level, BOOL charging) {
+  return [NSString stringWithFormat:@"{\"level\":%.6f,\"charging\":%@}", level,
+                                    charging ? @"true" : @"false"];
+}
 
-      // Monitoring must be ON for batteryLevel/batteryState to read anything but the "unknown"
-      // sentinel. Idempotent to enable; we leave it on (cheap, and a UI polling status wants it).
-      if (!device.isBatteryMonitoringEnabled) {
-        device.batteryMonitoringEnabled = YES;
-      }
+- (void)registerHandlers {
+  [self onMethod:@"status"
+         handler:^(NSString *args, NSString *callId, CanopyComplete complete) {
+           dispatch_async(dispatch_get_main_queue(), ^{
+             @try {
+               double level; BOOL charging;
+               readBattery(&level, &charging);
+               CanopyResolve(complete, @{ @"level": @(level), @"charging": @(charging) });
+             } @catch (NSException *e) {
+               CanopyReject(complete, @"rejected", e.reason ?: @"Battery.status: unexpected error");
+             }
+           });
+         }];
 
-      float raw = device.batteryLevel;              // 0.0..1.0, or -1.0 when unavailable
-      double level = (raw < 0.0f) ? 0.0 : (double)raw;
-      if (level > 1.0) { level = 1.0; }
+  // Stream: the base has recorded the sink and primed the cached reading; emit the current one
+  // too (a reading taken now, in case the cache predates a change).
+  __weak CanopyBatteryModule *weakSelf = self;
+  [self onMethod:@"changes"
+         handler:^(NSString *args, NSString *callId, CanopyComplete complete) {
+           dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf emitReading:YES]; });
+         }];
+}
 
-      UIDeviceBatteryState state = device.batteryState;
-      BOOL charging = (state == UIDeviceBatteryStateCharging ||
-                       state == UIDeviceBatteryStateFull);
+- (void)onFirstSubscriber:(NSString *)channel args:(NSString *)argsJson {
+  if (![channel isEqualToString:@"changes"] || _observing) { return; }
+  _observing = YES;
+  NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+  [nc addObserver:self
+         selector:@selector(onBatteryChanged)
+             name:UIDeviceBatteryStateDidChangeNotification
+           object:nil];
+  [nc addObserver:self
+         selector:@selector(onBatteryChanged)
+             name:UIDeviceBatteryLevelDidChangeNotification
+           object:nil];
+  UIDevice.currentDevice.batteryMonitoringEnabled = YES;  // main queue (see the base header)
+}
 
-      CanopyResolve(complete, @{
-        @"level":    @(level),
-        @"charging": @(charging),
-      });
-    } @catch (NSException *e) {
-      CanopyReject(complete, @"rejected", e.reason ?: @"Battery.status: unexpected error");
-    }
-  });
-  return YES;
+- (void)onBatteryChanged {
+  if (NSThread.isMainThread) { [self emitReading:NO]; }
+  else { dispatch_async(dispatch_get_main_queue(), ^{ [self emitReading:NO]; }); }
+}
+
+// Main thread only (all state is touched there).
+- (void)emitReading:(BOOL)always {
+  double level; BOOL charging;
+  readBattery(&level, &charging);
+  NSInteger percent = (NSInteger)llround(level * 100.0);
+  if (!always && percent == _lastPercent && charging == _lastCharging) { return; }
+  _lastPercent = percent;
+  _lastCharging = charging;
+  [self emitOnChannel:@"changes" event:statusJson(level, charging)];
+}
+
+- (void)dealloc {
+  [NSNotificationCenter.defaultCenter removeObserver:self];
 }
 
 @end

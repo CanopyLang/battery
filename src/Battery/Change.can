@@ -1,0 +1,48 @@
+module Battery.Change exposing
+    ( Status, decoder, percent, isChange )
+
+{-| The pure half of `Battery` (not exposed by the package): the wire decoder and the rule for
+which streamed readings count as a change. `Battery` re-exports `Status`; the tests import
+this module directly.
+
+@docs Status, decoder, percent, isChange
+
+-}
+
+import Json.Decode as Decode
+
+
+{-| Current battery state. `level` is 0.0..1.0; `charging` is true while charging or full. -}
+type alias Status =
+    { level : Float
+    , charging : Bool
+    }
+
+
+{-| `{"level": Float, "charging": Bool}`, the reply of `status` and every `changes` event. -}
+decoder : Decode.Decoder Status
+decoder =
+    Decode.map2 Status
+        (Decode.field "level" Decode.float)
+        (Decode.field "charging" Decode.bool)
+
+
+{-| The level in whole percent, rounded (0.004 is 0, 0.995 is 100). -}
+percent : Status -> Int
+percent s =
+    round (s.level * 100)
+
+
+{-| Whether `next` is worth delivering after `last` (the reading delivered before, `Nothing`
+when none has been): the first reading always is; after that only a different whole percent or
+a different `charging`. The hosts already filter this way; this keeps a duplicate (a host
+re-priming a reading) from reaching the app twice.
+-}
+isChange : Maybe Status -> Status -> Bool
+isChange last next =
+    case last of
+        Nothing ->
+            True
+
+        Just prev ->
+            prev.charging /= next.charging || percent prev /= percent next

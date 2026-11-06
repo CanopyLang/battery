@@ -1,19 +1,42 @@
 // BatteryModule.java — the Android module behind canopy/battery (module "Battery").
 //
-// A JniModule("Battery") capability: __canopy_call("Battery", method, …)
-// routes to invoke() here. canopy-native autolinks it from this package's native.json.
+// "changes" is a live SUBSCRIPTION, so native.json declares it as a streaming channel and the
+// C++ side is a canopy::StreamingJniModule: __canopy_call("Battery", method, …) routes to
+// invoke() here, and events go out through StreamingBridge.emit(...). "status" stays a one-shot
+// call resolved through ModuleReply. canopy-native autolinks it from this package's native.json.
 //
-// Wire contract (must match src/Battery.can):
-//   status {} -> {"level":<float>,"charging":<bool>}
+// Wire contract (must match src/Battery.can and src/Battery/Change.can):
+//   status  {}          -> {"level":<float 0.0..1.0>,"charging":<bool>}
+//   changes {} (stream) -> {"level":<float 0.0..1.0>,"charging":<bool>}, primed on subscribe,
+//                          then on every whole-percent level change or charging flip
 //
-// A sticky ACTION_BATTERY_CHANGED broadcast is read synchronously (registerReceiver(null, …)
-// returns the last sticky Intent immediately), so no thread hop is needed.
+// status reads the sticky ACTION_BATTERY_CHANGED broadcast synchronously (registerReceiver(null,
+// …) returns the last sticky Intent immediately), so no thread hop is needed.
+//
+// changes: the C++ StreamingJniModule calls invoke("changes", args, "") (sentinel callId="") on
+// EVERY subscribe. The first one registers a receiver on the application context for
+// ACTION_BATTERY_CHANGED (sent often: voltage and temperature updates too),
+// ACTION_POWER_CONNECTED and ACTION_POWER_DISCONNECTED. Each broadcast re-reads the battery
+// state and emits only when the whole percent or charging differs from the last emit, so the
+// bridge is not flooded. Every subscribe also emits the current reading (the prime), so a new
+// stream is right at once; src/Battery.can drops it for listeners that already have it. The
+// receiver is process-lived, like LifecycleModule's observers: cheap, and it keeps the C++
+// side's cached last event (replayed to later subscribers) current.
+//
+// "charging" means BATTERY_STATUS_CHARGING or _FULL, as in status. The power broadcasts can
+// arrive just before the battery status follows; the next ACTION_BATTERY_CHANGED (sent on every
+// plug change) then emits the settled state.
+//
+// THREADING: the receiver runs on the main thread; StreamingBridge.emit hops onto the JS thread
+// internally. The last-emitted state is guarded by the class lock.
 package com.canopyhost.modules;
 
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.os.BatteryManager;
+import android.os.Build;
 
 import com.canopyhost.ModuleReply;
 import com.canopyhost.MainActivity;
@@ -22,9 +45,14 @@ import org.json.JSONObject;
 
 public final class BatteryModule {
 
+  public static final String MODULE = "Battery";
+
+  private static boolean observing = false;
+  private static int lastPercent = -1;
+  private static boolean lastCharging = false;
+
   public static void invoke(String method, String argsJson, String callId) {
     try {
-      JSONObject args = new JSONObject(argsJson == null || argsJson.isEmpty() ? "{}" : argsJson);
       switch (method) {
         case "status": {
           Context ctx = MainActivity.appContext();
@@ -33,26 +61,94 @@ public final class BatteryModule {
           Intent i = ctx.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
           if (i == null) { ModuleReply.err(callId, "rejected", "no battery status available"); break; }
 
-          int level = i.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
-          int scale = i.getIntExtra(BatteryManager.EXTRA_SCALE, -1);
-          int status = i.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
-
-          double pct = (level >= 0 && scale > 0) ? ((double) level / (double) scale) : 0.0;
-          boolean charging = status == BatteryManager.BATTERY_STATUS_CHARGING
-              || status == BatteryManager.BATTERY_STATUS_FULL;
-
-          JSONObject out = new JSONObject();
-          out.put("level", pct);
-          out.put("charging", charging);
-          ModuleReply.ok(callId, out.toString());
+          ModuleReply.ok(callId, json(level(i), charging(i)));
           break;
         }
+        case "changes":
+          subscribe();  // stream notify (callId ""): never resolved
+          break;
         default:
           ModuleReply.err(callId, "module_not_found", "Battery." + method);
       }
     } catch (Throwable t) {
       ModuleReply.err(callId, t);
     }
+  }
+
+  // ---- changes --------------------------------------------------------------
+
+  private static synchronized void subscribe() {
+    Context ctx = MainActivity.appContext();
+    if (ctx == null) { return; }
+    if (!observing) {
+      IntentFilter filter = new IntentFilter();
+      filter.addAction(Intent.ACTION_BATTERY_CHANGED);
+      filter.addAction(Intent.ACTION_POWER_CONNECTED);
+      filter.addAction(Intent.ACTION_POWER_DISCONNECTED);
+      BroadcastReceiver receiver = new BroadcastReceiver() {
+        @Override public void onReceive(Context c, Intent intent) { onBroadcast(c, intent); }
+      };
+      // System broadcasts reach a not-exported receiver; Android 14 wants the flag stated.
+      Intent sticky = Build.VERSION.SDK_INT >= 33
+          ? ctx.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+          : ctx.registerReceiver(receiver, filter);
+      observing = true;
+      if (sticky != null) { emitAlways(sticky); return; }
+    }
+    Intent now = ctx.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+    if (now != null) { emitAlways(now); }
+  }
+
+  private static void onBroadcast(Context ctx, Intent intent) {
+    // The power broadcasts carry no battery extras: read the sticky battery state instead.
+    Intent battery = Intent.ACTION_BATTERY_CHANGED.equals(intent.getAction())
+        ? intent
+        : ctx.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+    if (battery != null) { emitIfChanged(battery); }
+  }
+
+  private static synchronized void emitIfChanged(Intent battery) {
+    double level = level(battery);
+    boolean charging = charging(battery);
+    int percent = (int) Math.round(level * 100.0);
+    if (percent == lastPercent && charging == lastCharging) { return; }
+    emit(level, percent, charging);
+  }
+
+  private static synchronized void emitAlways(Intent battery) {
+    double level = level(battery);
+    emit(level, (int) Math.round(level * 100.0), charging(battery));
+  }
+
+  private static void emit(double level, int percent, boolean charging) {
+    lastPercent = percent;
+    lastCharging = charging;
+    try {
+      StreamingBridge.emit(MODULE, "changes", json(level, charging));
+    } catch (Throwable ignored) {
+      // a JSON failure cannot happen for two primitives; never crash the receiver
+    }
+  }
+
+  // ---- reading the sticky Intent --------------------------------------------
+
+  private static double level(Intent i) {
+    int level = i.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+    int scale = i.getIntExtra(BatteryManager.EXTRA_SCALE, -1);
+    return (level >= 0 && scale > 0) ? Math.min(1.0, (double) level / (double) scale) : 0.0;
+  }
+
+  private static boolean charging(Intent i) {
+    int status = i.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
+    return status == BatteryManager.BATTERY_STATUS_CHARGING
+        || status == BatteryManager.BATTERY_STATUS_FULL;
+  }
+
+  private static String json(double level, boolean charging) throws org.json.JSONException {
+    JSONObject out = new JSONObject();
+    out.put("level", level);
+    out.put("charging", charging);
+    return out.toString();
   }
 
   private BatteryModule() {}

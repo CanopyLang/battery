@@ -1,0 +1,120 @@
+module Main exposing (main)
+
+{-| canopy/battery on a device. At start the app reads `Battery.status` once and subscribes
+to `Battery.changes`; every reading is listed and logged (`Debug.log`, tag "batterytest", for
+`adb logcat`). Plug the charger in or out (on an emulator: `adb emu power ac on|off`,
+`adb emu power capacity 42`) and a new `changes` line appears.
+
+The button drops the subscription and takes it again, which restarts the host stream: the
+current reading arrives again at once.
+
+-}
+
+import Battery
+import Css
+import Css.Value as V
+import Native
+import Native.Attributes as A
+import Native.Css as Style
+import Native.Events as Events
+import Native.Module as NM
+import Task
+
+
+type alias Model =
+    { log : List String
+    , following : Bool
+    }
+
+
+type Msg
+    = GotStatus (Result NM.Error Battery.Status)
+    | Changed Battery.Status
+    | Toggle
+
+
+main : Native.Program () Model Msg
+main =
+    Native.element
+        { init = \_ -> ( { log = [], following = True }, Task.attempt GotStatus Battery.status )
+        , view = view
+        , update = update
+        , subscriptions =
+            \model ->
+                if model.following then
+                    Battery.changes Changed
+
+                else
+                    Sub.none
+        }
+
+
+update : Msg -> Model -> ( Model, Cmd Msg )
+update msg model =
+    case msg of
+        GotStatus (Ok s) ->
+            ( add ("OK status: " ++ show s) model, Cmd.none )
+
+        GotStatus (Err _) ->
+            ( add "FAIL status" model, Cmd.none )
+
+        Changed s ->
+            ( add ("changes: " ++ show s) model, Cmd.none )
+
+        Toggle ->
+            ( add
+                (if model.following then
+                    "unsubscribed"
+
+                 else
+                    "subscribed"
+                )
+                { model | following = not model.following }
+            , Cmd.none
+            )
+
+
+add : String -> Model -> Model
+add line model =
+    { model | log = model.log ++ [ Debug.log "batterytest" line ] }
+
+
+show : Battery.Status -> String
+show s =
+    String.fromInt (round (s.level * 100))
+        ++ "% "
+        ++ (if s.charging then
+                "charging"
+
+            else
+                "not charging"
+           )
+
+
+view : Model -> Native.Node Msg
+view model =
+    Native.column
+        (Style.css [ flexOne, Css.padding (V.px 24), Css.backgroundColor (V.hex "#0E0E10"), Css.gap (V.px 10) ])
+        ([ Native.text (Style.css [ Css.fontSize (V.px 22), Css.color (V.hex "#F0A847") ]) "canopy/battery"
+         , Native.pressable
+            (Style.css [ Css.backgroundColor (V.hex "#5BB98C"), Css.borderRadius (V.px 12), Css.paddingTop (V.px 10), Css.paddingBottom (V.px 10), Css.paddingLeft (V.px 24), Css.paddingRight (V.px 24) ]
+                ++ [ Events.onPress Toggle, A.testID "toggle" ]
+            )
+            [ Native.text (Style.css [ Css.fontSize (V.px 16), Css.color (V.hex "#0E0E10") ])
+                (if model.following then
+                    "Unsubscribe"
+
+                 else
+                    "Subscribe"
+                )
+            ]
+         ]
+            ++ List.indexedMap
+                (\i l -> Native.text (Style.css [ Css.fontSize (V.px 13), Css.color (V.hex "#E8EAED") ] ++ [ A.testID ("log-" ++ String.fromInt i) ]) l)
+                model.log
+        )
+
+
+flexOne : Css.Style
+flexOne =
+    Css.flex (V.num 1) (V.num 1) (V.px 0)

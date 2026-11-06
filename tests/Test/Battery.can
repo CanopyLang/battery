@@ -6,17 +6,22 @@ module Test.Battery exposing (main)
 `native/android/BatteryModule.java` and `native/ios/CanopyBatteryModule.mm` implement: module "Battery", the
 method name, the args JSON, the reply decoding, and the failures an app sees.
 
+`Battery.Change` holds the pure part of `changes`: the event decoder and the rule for which
+streamed readings reach the app; those are tested directly.
+
 Run with:  canopy test tests/
 
 -}
 
+import Battery.Change as Change
 import Expect
+import Json.Decode as Decode
 import Json.Encode as Encode
 import Native.Module as NM
 import Native.Testing.Host as Host
 import Battery
 import Task
-import Test exposing (Test, asyncTest, describe)
+import Test exposing (Test, asyncTest, describe, test)
 
 
 main : Test
@@ -42,7 +47,41 @@ main =
                 |> Task.map (Expect.equal (Err (NM.ModuleNotFound "Battery")))
                 |> Task.mapError never
             )
+        , describe "changes events" changeTests
         ]
+
+
+changeTests : List Test
+changeTests =
+    [ test "an event decodes to a Status"
+        (\_ ->
+            Decode.decodeString Change.decoder "{\"level\":0.42,\"charging\":false}"
+                |> Expect.equal (Ok { level = 0.42, charging = False })
+        )
+    , test "an event without charging does not decode"
+        (\_ ->
+            Decode.decodeString Change.decoder "{\"level\":0.42}"
+                |> Result.toMaybe
+                |> Expect.equal Nothing
+        )
+    , test "percent rounds the level to a whole percent"
+        (\_ ->
+            List.map (\l -> Change.percent { level = l, charging = False }) [ 0.0, 0.004, 0.425, 0.995, 1.0 ]
+                |> Expect.equal [ 0, 0, 43, 100, 100 ]
+        )
+    , test "the first reading is always a change"
+        (\_ -> Change.isChange Nothing { level = 0.5, charging = False } |> Expect.equal True)
+    , test "the same reading again is not a change"
+        (\_ -> Change.isChange (Just { level = 0.5, charging = False }) { level = 0.5, charging = False } |> Expect.equal False)
+    , test "less than a whole percent is not a change"
+        (\_ -> Change.isChange (Just { level = 0.501, charging = True }) { level = 0.503, charging = True } |> Expect.equal False)
+    , test "a whole percent is a change"
+        (\_ -> Change.isChange (Just { level = 0.5, charging = True }) { level = 0.51, charging = True } |> Expect.equal True)
+    , test "charging starting is a change at the same level"
+        (\_ -> Change.isChange (Just { level = 0.5, charging = False }) { level = 0.5, charging = True } |> Expect.equal True)
+    , test "charging stopping is a change at the same level"
+        (\_ -> Change.isChange (Just { level = 0.8, charging = True }) { level = 0.8, charging = False } |> Expect.equal True)
+    ]
 
 
 isDecodeError : Result NM.Error a -> Bool

@@ -1,8 +1,9 @@
 {
-  "_comment": "native.json — the canopy-native autolink manifest for canopy/battery. The COMPILER never reads this; only `canopy-native` does. Declaring the module here + shipping native/android (BatteryModule.java) and native/ios (CanopyBatteryModule.mm) autolinks the capability into an app with NO host edits. One-shot (no streaming).",
+  "_comment": "native.json — the canopy-native autolink manifest for canopy/battery. The COMPILER never reads this; only `canopy-native` does. Declaring the module here + shipping native/android (BatteryModule.java) and native/ios (CanopyBatteryModule.mm) autolinks the capability into an app with NO host edits. `status` is a one-shot call; `changes` is a streaming state channel (cached and replayed to a new subscriber), so the module rides the StreamingJniModule on Android and CanopyStreamingModuleBase on iOS.",
   "modules": [
     {
       "name": "Battery",
+      "streaming": ["changes"],
       "kind": "jni"
     }
   ],

@@ -1,20 +1,42 @@
-module Battery exposing
-    ( Status, status )
+effect module Battery where { subscription = MySub } exposing
+    ( Status, status, changes )
 
 {-| Battery capability.
 
-Read the current battery level and charging state. The result is a one-shot `Task` you run
-with `Task.attempt`.
+Read the battery level and charging state once, or follow it live.
 
-    Task.attempt GotBattery Battery.status
+  - [`status`](#status) — a one-shot `Task` you run with `Task.attempt`.
+  - [`changes`](#changes) — a `Sub` that fires with the current `Status` as soon as it starts,
+    then again whenever charging starts or stops or the level moves by a whole percent. Use it
+    to react to being docked or plugged in (turn on an always-listening mode while charging,
+    say) without polling.
 
-@docs Status, status
+```
+Task.attempt GotBattery Battery.status
+
+subscriptions model =
+    Battery.changes BatteryChanged
+```
+
+Because it has a subscription, `Battery` is an `effect module`, like `Lifecycle` in
+canopy/navigation: one host stream (`Native.Module.callStreaming "Battery" "changes"`) runs
+while at least one `changes` subscription exists, shared by all of them, and stops when the
+last one goes. The host primes a new stream with the current reading.
+
+No permission is needed. Android: `BatteryModule.java` (`ACTION_BATTERY_CHANGED`,
+`ACTION_POWER_CONNECTED`, `ACTION_POWER_DISCONNECTED`). iOS: `CanopyBatteryModule.mm`
+(`UIDevice` battery notifications). Without the native module (a web build) `status` fails
+with `Native.Module.ModuleNotFound "Battery"` and `changes` never fires.
+
+@docs Status, status, changes
 
 -}
 
+import Battery.Change as Change
 import Json.Decode as Decode
 import Json.Encode as Encode
 import Native.Module as NM
+import Process
 import Task exposing (Task)
 
 
@@ -28,11 +50,91 @@ type alias Status =
 {-| Read the current battery `level` (0.0..1.0) and `charging` state. No permission required. -}
 status : Task NM.Error Status
 status =
-    NM.call "Battery" "status" (Encode.object []) statusDecoder
+    NM.call "Battery" "status" (Encode.object []) Change.decoder
 
 
-statusDecoder : Decode.Decoder Status
-statusDecoder =
-    Decode.map2 Status
-        (Decode.field "level" Decode.float)
-        (Decode.field "charging" Decode.bool)
+{-| Follow the battery. Fires with the current `Status` when the subscription starts, then
+whenever `charging` flips or the level changes by a whole percent (smaller changes, and the
+host's frequent voltage/temperature updates, are not delivered).
+
+A subscription added while another `changes` subscription is already running shares its stream
+and hears from the next change on; the first one hears the current reading at once.
+
+    subscriptions model =
+        Battery.changes BatteryChanged
+
+-}
+changes : (Status -> msg) -> Sub msg
+changes toMsg =
+    subscription (Changes toMsg)
+
+
+
+-- EFFECT MANAGER
+
+
+type MySub msg
+    = Changes (Status -> msg)
+
+
+subMap : (a -> b) -> MySub a -> MySub b
+subMap func (Changes toMsg) =
+    Changes (toMsg >> func)
+
+
+{-| The live stream (while there are subscriptions) and the reading delivered last, so a host
+re-priming the same reading does not reach the app twice. `last` resets when the stream stops:
+a new stream's first reading is always delivered. -}
+type alias State msg =
+    { pid : Maybe Process.Id
+    , last : Maybe Status
+    , subs : List (MySub msg)
+    }
+
+
+init : Task Never (State msg)
+init =
+    Task.succeed (State Nothing Nothing [])
+
+
+type alias MyRouter msg =
+    Platform.Router msg SelfMsg
+
+
+type SelfMsg
+    = Reading Decode.Value
+
+
+onEffects : MyRouter msg -> List (MySub msg) -> State msg -> Task Never (State msg)
+onEffects router subs state =
+    case ( subs, state.pid ) of
+        ( [], Just pid ) ->
+            Process.kill pid
+                |> Task.map (\_ -> State Nothing Nothing [])
+
+        ( [], Nothing ) ->
+            Task.succeed (State Nothing Nothing [])
+
+        ( _, Nothing ) ->
+            NM.callStreaming "Battery" "changes" (Encode.object []) (\v -> Platform.sendToSelf router (Reading v))
+                |> Task.map (\pid -> State (Just pid) Nothing subs)
+                |> Task.onError (\_ -> Task.succeed (State Nothing Nothing subs))
+
+        ( _, Just _ ) ->
+            Task.succeed { state | subs = subs }
+
+
+onSelfMsg : MyRouter msg -> SelfMsg -> State msg -> Task Never (State msg)
+onSelfMsg router (Reading raw) state =
+    case Decode.decodeValue Change.decoder raw of
+        Ok reading ->
+            if Change.isChange state.last reading then
+                Task.sequence (List.map (\(Changes toMsg) -> Platform.sendToApp router (toMsg reading)) state.subs)
+                    |> Task.map (\_ -> { state | last = Just reading })
+
+            else
+                Task.succeed state
+
+        Err _ ->
+            -- A malformed event is dropped; the stream stays open.
+            Task.succeed state

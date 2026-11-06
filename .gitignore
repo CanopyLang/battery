@@ -6,3 +6,9 @@ artifacts.dat
 node_modules/
 .DS_Store
 *.log
+
+# Example app build output (debug APKs, bundles, generated host code)
+examples/*/build/
+examples/*/dist/
+*.apk
+*.aab
